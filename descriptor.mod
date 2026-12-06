@@ -94,4 +94,4 @@ dependencies={
 	"*UMC* Technology Completed"
 	"*UMC* Generic Completed"
 }
-supported_version="1.19.*"
+supported_version="1.20.*"
