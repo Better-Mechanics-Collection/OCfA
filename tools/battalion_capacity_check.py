@@ -26,14 +26,18 @@ INSTRUCTIONS FOR AN AI (read before using or editing)
    1 + strain. Strain = military_factories * upkeep * efficiency.
 3. "Industrial Efficiency" on the tooltip = 1 - consumer goods share (clamped
    0..1). It multiplies capacity AND enters the strain.
-4. Use --sweep-mil to see how capacity responds to military factories under
-   the script's strain and the what-if strain modes (capped, log). The what-if
-   modes are NOT in the game; they exist to size a fix before editing script.
+4. Strain, current script: the total weighted factory points F are compressed to
+   F/(1 + k*F) BEFORE the industry ratio (k = @OCfA_strain_k). The tooltip's
+   "Strain Factor" is k*F. Capacity rises with every factory but each adds less.
+   The old behaviour (divide the finished cap by 1 + 0.005*mil*eff) is kept as
+   --strain-mode legacy only to replay tooltips taken before the change.
+   --sweep-mil compares script, legacy and no-strain across factory counts.
 5. Always say what was computed (this tool), what was read from the tooltip,
    and what was inferred. Do not claim a fix works until it has been run in
    game and the tooltip re-read.
 6. Known small gap: the tooltip's factory weight (8192.5 in the Reichsflagge
-   sample) is ~19 above the weights computed from its own factory counts. The
+   sample, taken under the legacy formula) is ~19 above the weight computed from
+   its own factory counts. The
    cause is not identified, so selftest allows +-2 on capacity.
 
 Requires only the Python standard library.
@@ -51,7 +55,7 @@ NEEDED = [
     "OCfA_pop_core_weight", "OCfA_pop_non_core_weight", "OCfA_pop_divisor",
     "OCfA_state_weight", "OCfA_mil_weight", "OCfA_civ_weight",
     "OCfA_dockyard_weight", "industry_scaling_multiplier", "min_industry_factor",
-    "OCfA_upkeep_per_military", "OCfA_is_major_mult", "OCfA_has_war_mult",
+    "OCfA_strain_k", "OCfA_is_major_mult", "OCfA_has_war_mult",
     "OCfA_min_capacity", "OCfA_max_capacity",
 ]
 
@@ -74,16 +78,6 @@ def load_constants(overrides):
     return consts
 
 
-def strain_divisor(strain, mode, cap):
-    if mode == "script":
-        return 1.0 + strain
-    if mode == "capped":
-        return 1.0 + min(strain, cap)
-    if mode == "log":
-        return 1.0 + math.log1p(strain)
-    raise ValueError(mode)
-
-
 def calc_capacity(c, a, strain_mode="script"):
     """Mirrors OCfA_calculate_battalion_capacity_formula. Returns a dict."""
     core = a["core_pop_k"] * c["OCfA_pop_core_weight"] * (1 + a["core_bonus"]) / c["OCfA_pop_divisor"]
@@ -92,17 +86,21 @@ def calc_capacity(c, a, strain_mode="script"):
 
     F = (a["mil"] * c["OCfA_mil_weight"] + a["civ"] * c["OCfA_civ_weight"]
          + a["dock"] * c["OCfA_dockyard_weight"]) * (1 + a["factory_bonus"])
+    strain = 0.0
+    div = 1.0
+    if strain_mode == "script" and a["strain_on"]:
+        strain = F * c["OCfA_strain_k"]
+        div = 1.0 + strain
+        F = F / div
     industry = max(c["min_industry_factor"],
                    ((F - base) / (F + base) + 1) * c["industry_scaling_multiplier"])
 
     eff = max(0.0, min(1.0, 1.0 - a["cg"])) if a["mob"] else 1.0
     cap = base * industry * eff
 
-    strain = 0.0
-    div = 1.0
-    if a["strain_on"]:
-        strain = max(0.0, a["mil"] * c["OCfA_upkeep_per_military"] * eff)
-        div = strain_divisor(strain, strain_mode, a["strain_cap"])
+    if strain_mode == "legacy" and a["strain_on"]:
+        strain = max(0.0, a["mil"] * a["legacy_upkeep"] * eff)
+        div = 1.0 + strain
         cap /= div
 
     cap += a["limit_bonus"]
@@ -118,7 +116,7 @@ def calc_capacity(c, a, strain_mode="script"):
 def defaults(**kw):
     a = dict(core_pop_k=0, noncore_pop_k=0, states=0, mil=0, civ=0, dock=0, cg=0.0,
              core_bonus=0, noncore_bonus=0, pop_bonus=0, factory_bonus=0, limit_bonus=0,
-             major=False, war=False, mob=True, strain_on=True, strain_cap=2.0)
+             major=False, war=False, mob=True, strain_on=True, legacy_upkeep=0.005)
     a.update(kw)
     return a
 
@@ -135,12 +133,13 @@ TOOLTIP_CASES = [
 def selftest(c):
     ok = True
     for name, a, shown in TOOLTIP_CASES:
-        got = calc_capacity(c, a)["cap"]
+        got = calc_capacity(c, a, "legacy")["cap"]
         good = abs(got - shown) <= 2
         ok &= good
         print(f"[{'PASS' if good else 'FAIL'}] {name}: tool={got} game={shown}")
-    print("Selftest compares against two tooltip readings; it validates the formula "
-          "only while the script's constants and structure are unchanged.")
+    print("Selftest replays two tooltips taken BEFORE the 2026-12 strain change, so it "
+          "uses the legacy divisor. It anchors the rest of the formula; it does not "
+          "validate the current strain, which needs a new in-game tooltip.")
     return ok
 
 
@@ -159,9 +158,9 @@ def main():
     p.add_argument("--war", action="store_true", help="country is at war (x has_war_mult)")
     p.add_argument("--no-mob", action="store_true", help="mobilization rule OFF (efficiency = 1)")
     p.add_argument("--no-strain", action="store_true", help="strain rule OFF")
-    p.add_argument("--strain-mode", choices=["script", "capped", "log"], default="script",
-                   help="script = current game behaviour; capped/log = what-ifs")
-    p.add_argument("--strain-cap", type=float, default=2.0, help="cap for --strain-mode capped")
+    p.add_argument("--strain-mode", choices=["script", "legacy"], default="script",
+                   help="script = current script (F/(1+k*F), k from @OCfA_strain_k); "
+                        "legacy = the old final-cap divisor, kept to replay the 2026-12-02 tooltips")
     p.add_argument("--load", type=float, help="current battalion load, to print the ratio")
     for k in ("core_bonus", "noncore_bonus", "pop_bonus", "factory_bonus", "limit_bonus"):
         p.add_argument("--" + k.replace("_", "-"), type=float, default=0,
@@ -179,18 +178,18 @@ def main():
     a = defaults(core_pop_k=args.core_pop_k, noncore_pop_k=args.noncore_pop_k, states=args.states,
                  mil=args.mil, civ=args.civ, dock=args.dock, cg=args.cg, major=args.major,
                  war=args.war, mob=not args.no_mob, strain_on=not args.no_strain,
-                 strain_cap=args.strain_cap, core_bonus=args.core_bonus,
+                 core_bonus=args.core_bonus,
                  noncore_bonus=args.noncore_bonus, pop_bonus=args.pop_bonus,
                  factory_bonus=args.factory_bonus, limit_bonus=args.limit_bonus)
 
     if args.sweep_mil:
-        print(f"{'mil':>6} {'strain':>7} {'script':>8} {'capped':>8} {'log':>8} {'no-strain':>10}")
+        print(f"{'mil':>6} {'strain':>7} {'script':>8} {'legacy':>8} {'no-strain':>10}")
         for m in (float(x) for x in args.sweep_mil.split(",")):
             row = dict(a, mil=m)
-            r = {mode: calc_capacity(c, row, mode) for mode in ("script", "capped", "log")}
+            r = {mode: calc_capacity(c, row, mode) for mode in ("script", "legacy")}
             off = calc_capacity(c, dict(row, strain_on=False))
             print(f"{m:6.0f} {r['script']['strain']:7.2f} {r['script']['cap']:8d} "
-                  f"{r['capped']['cap']:8d} {r['log']['cap']:8d} {off['cap']:10d}")
+                  f"{r['legacy']['cap']:8d} {off['cap']:10d}")
         return
 
     r = calc_capacity(c, a, args.strain_mode)
